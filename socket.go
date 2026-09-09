@@ -55,7 +55,10 @@ type Socket struct {
 	messageCallbacks map[Ref]func(Message)
 	channels         map[string]*Channel
 
-	// heartbeat related state
+	// heartbeat related state, guarded by hbMu. The heartbeat goroutine, the
+	// transport goroutine that opens and closes the connection, and the reader
+	// goroutine that routes replies all touch it.
+	hbMu    sync.Mutex
 	hbMsg   chan *Message
 	hbClose chan any
 	hbRef   Ref
@@ -362,10 +365,19 @@ func (s *Socket) onConnMessage(data []byte) {
 
 	s.Logger.Printf(LogDebug, "socket", "Received message: %+v", msg)
 
-	if msg.Topic == "phoenix" && msg.Ref == s.hbRef {
-		// Send this message to the heartbeat goroutine
-		s.hbMsg <- msg
-		return
+	if msg.Topic == "phoenix" {
+		s.hbMu.Lock()
+		hbMsg, hbClose, hbRef := s.hbMsg, s.hbClose, s.hbRef
+		s.hbMu.Unlock()
+		if msg.Ref == hbRef && hbMsg != nil {
+			// Send this message to the heartbeat goroutine, unless it stopped
+			// first: hbMsg is unbuffered and nobody would ever receive.
+			select {
+			case hbMsg <- msg:
+			case <-hbClose:
+			}
+			return
+		}
 	}
 
 	for _, cb := range callbackSnapshot(s, s.messageCallbacks) {
@@ -387,46 +399,75 @@ func (s *Socket) onConnMessage(data []byte) {
  * Heartbeat related functionality
  */
 func (s *Socket) startHeartbeat() {
-	s.hbClose = make(chan any)
-	s.hbMsg = make(chan *Message)
+	s.hbMu.Lock()
+	hbClose := make(chan any)
+	hbMsg := make(chan *Message)
+	s.hbClose, s.hbMsg, s.hbRef = hbClose, hbMsg, 0
+	s.hbMu.Unlock()
+
 	if startHeartbeat {
-		go s.heartbeat()
+		go s.heartbeat(hbClose, hbMsg)
 	}
 }
 
 func (s *Socket) stopHeartbeat() {
+	s.hbMu.Lock()
+	defer s.hbMu.Unlock()
+
+	if s.hbClose == nil {
+		return
+	}
+	// Only hbClose is closed. The reader goroutine may be sending on hbMsg
+	// right now, and closing a channel under a sender panics.
 	close(s.hbClose)
-	close(s.hbMsg)
+	s.hbClose, s.hbMsg, s.hbRef = nil, nil, 0
 }
 
-func (s *Socket) heartbeat() {
+// heartbeatRef reports the ref of the heartbeat currently awaiting a reply.
+func (s *Socket) heartbeatRef() Ref {
+	s.hbMu.Lock()
+	defer s.hbMu.Unlock()
+	return s.hbRef
+}
+
+// setHeartbeatRef records a ref for the heartbeat owning hbClose, so a run
+// stopped by a reconnect cannot write over the run that replaced it.
+func (s *Socket) setHeartbeatRef(owner chan any, ref Ref) {
+	s.hbMu.Lock()
+	defer s.hbMu.Unlock()
+	if s.hbClose != owner {
+		return
+	}
+	s.hbRef = ref
+}
+
+func (s *Socket) heartbeat(hbClose chan any, hbMsg chan *Message) {
 	s.Logger.Println(LogDebug, "heartbeat", "heartbeat goroutine started")
 
 	defer func() {
 		s.Logger.Println(LogDebug, "heartbeat", "heartbeat goroutine stopped")
 	}()
 
-	s.hbRef = 0
-
 	for {
 		timer := time.NewTimer(s.HeartbeatInterval)
 
 		select {
-		case <-s.hbClose:
+		case <-hbClose:
 			timer.Stop()
 			return
-		case msg := <-s.hbMsg:
+		case msg := <-hbMsg:
 			s.Logger.Println(LogDebug, "heartbeat", "Got heartbeat message", msg)
 			timer.Stop()
-			s.hbRef = 0
+			s.setHeartbeatRef(hbClose, 0)
 		case <-timer.C:
 			if !s.Transport.IsConnected() {
 				continue
 			}
-			if s.hbRef == 0 {
-				s.hbRef = s.MakeRef()
-				s.Logger.Println(LogDebug, "heartbeat", "Sending heartbeat", s.hbRef)
-				err := s.PushMessage(Message{Topic: "phoenix", Event: string(HeartBeatEvent), Payload: nil, Ref: s.hbRef})
+			if s.heartbeatRef() == 0 {
+				ref := s.MakeRef()
+				s.setHeartbeatRef(hbClose, ref)
+				s.Logger.Println(LogDebug, "heartbeat", "Sending heartbeat", ref)
+				err := s.PushMessage(Message{Topic: "phoenix", Event: string(HeartBeatEvent), Payload: nil, Ref: ref})
 				if err != nil {
 					s.Logger.Println(LogError, "heartbeat", "Error when sending heartbeat", err)
 				}

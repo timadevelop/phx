@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"sync"
 	"testing"
+	"time"
 )
 
 func openSocket(t *testing.T) *Socket {
@@ -84,5 +85,43 @@ func TestConcurrentChannelForSameTopicIsShared(t *testing.T) {
 		if registered, ok := socket.getChannel(topic); !ok || registered != first {
 			t.Fatal("registered channel is not the one callers received")
 		}
+	}
+}
+
+// Run with -race. The heartbeat goroutine writes the outstanding ref, the
+// transport goroutine replaces the heartbeat state on every open and close,
+// and the reader goroutine reads both to route replies. Closing the message
+// channel under that reader used to panic outright.
+func TestHeartbeatStateAcrossReconnects(t *testing.T) {
+	socket := openSocket(t)
+	socket.HeartbeatInterval = time.Millisecond
+	heartbeat := []byte(`["","1","phoenix","phx_reply",{"status":"ok","response":{}}]`)
+
+	var workers sync.WaitGroup
+	start := make(chan struct{})
+	workers.Add(1)
+	go func() {
+		defer workers.Done()
+		<-start
+		for i := 0; i < 300; i++ {
+			socket.onConnOpen()
+			socket.onConnClose()
+		}
+	}()
+	for reader := 0; reader < 3; reader++ {
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			for i := 0; i < 300; i++ {
+				socket.onConnMessage(heartbeat)
+			}
+		}()
+	}
+
+	close(start)
+	workers.Wait()
+	if ref := socket.heartbeatRef(); ref != 0 {
+		t.Fatalf("stopped heartbeat left ref %v outstanding", ref)
 	}
 }
