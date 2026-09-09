@@ -24,6 +24,7 @@ type Push struct {
 	// Timeout is the time to wait for a reply before triggering a "timeout" event.
 	Timeout time.Duration
 
+	sendMu       sync.Mutex
 	mu           sync.RWMutex
 	channel      *Channel
 	Ref          Ref
@@ -48,38 +49,53 @@ func NewPush(channel *Channel, event string, payload any, timeout time.Duration)
 
 // Send will actually push the event to the server.
 func (p *Push) Send() error {
-	p.reset()
-	p.Ref = p.channel.socket.MakeRef()
-	p.timeoutTimer = time.AfterFunc(p.Timeout, p.timeout)
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	p.mu.Lock()
+	p.resetLocked()
+	ref := p.channel.socket.MakeRef()
+	p.Ref = ref
+	// Install the reply binding before the transport can deliver a response.
+	// Both completion paths belong to this attempt, not a later rejoin.
+	p.bindingRef = p.channel.OnRef(ref, string(ReplyEvent), func(payload any) {
+		p.complete(ref, payload)
+	})
+	p.timeoutTimer = time.AfterFunc(p.Timeout, func() {
+		p.complete(ref, map[string]any{"status": "timeout", "response": nil})
+	})
+	p.mu.Unlock()
 
 	err := p.channel.socket.PushMessage(Message{
 		Topic:   p.channel.topic,
 		Event:   p.Event,
 		Payload: p.Payload,
-		Ref:     p.Ref,
+		Ref:     ref,
 		JoinRef: p.channel.JoinRef(),
 	})
 	if err != nil {
+		p.complete(ref, nil)
 		return err
 	}
-	p.sent = true
-
-	p.bindingRef = p.channel.OnRef(p.Ref, string(ReplyEvent), func(payload any) {
-		// This runs in the Transports goroutine
-		p.mu.Lock()
-		defer p.mu.Unlock()
-
-		p.cancelTimeout()
-		p.channel.Off(p.bindingRef)
-		p.reply = payload
-		p.callCallbacks(payload)
-	})
+	p.mu.Lock()
+	if p.Ref == ref {
+		p.sent = true
+	}
+	p.mu.Unlock()
 
 	return nil
 }
 
 func (p *Push) IsSent() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	return p.sent
+}
+
+// Reference returns the current send reference safely during a rejoin.
+func (p *Push) Reference() Ref {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.Ref
 }
 
 // Receive registers the given event handler for the given status.
@@ -88,23 +104,12 @@ func (p *Push) IsSent() bool {
 // If a custom event handler (handle_in/3) does not reply (returns :noreply) then the only events that will trigger
 // here are "error" and "timeout".
 func (p *Push) Receive(status string, callback pushCallback) {
-	if p.reply != nil {
-		replyStatus, replyResponse, ok := p.deconstructPayload(p.reply)
-		if ok && replyStatus == status {
-			callback(replyResponse)
-			return
-		}
-	}
-
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	p.callbacks = append(p.callbacks, &pushBinding{status: status, callback: callback})
-}
-
-func (p *Push) callCallbacks(payload any) {
-	status, response, ok := p.deconstructPayload(payload)
-	if ok {
-		p.trigger(status, response)
+	replyStatus, response, ok := p.deconstructPayload(p.reply)
+	p.mu.Unlock()
+	if ok && replyStatus == status {
+		callback(response)
 	}
 }
 
@@ -130,7 +135,11 @@ func (p *Push) deconstructPayload(payload any) (status string, response any, ok 
 }
 
 func (p *Push) trigger(status string, response any) {
-	for _, callback := range p.callbacks {
+	p.mu.Lock()
+	p.reply = map[string]any{"status": status, "response": response}
+	callbacks := append([]*pushBinding(nil), p.callbacks...)
+	p.mu.Unlock()
+	for _, callback := range callbacks {
 		if callback.status == status {
 			go callback.callback(response)
 		}
@@ -144,35 +153,45 @@ func (p *Push) cancelTimeout() {
 	}
 }
 
-func (p *Push) timeout() {
-	// This runs in the Timer's goroutine.
-	// Timeout is terminal: unbind to avoid dangling bindings retaining payloads.
-	// This changes original behavior! It now ignores late replies since the push is already timed out.
-	// Also timeout callbacks are now be called **after** unbinding.
-	// We intentionally snapshot callbacks so we don't hold the lock while calling user code.
+// complete accepts at most one reply, timeout or send failure per attempt.
+// A stopped timer or queued reply from an older attempt cannot retire a rejoin.
+func (p *Push) complete(ref Ref, payload any) {
 	p.mu.Lock()
-	ref := p.bindingRef
+	if p.Ref != ref || p.bindingRef == 0 {
+		p.mu.Unlock()
+		return
+	}
+	p.cancelTimeout()
+	p.channel.Off(p.bindingRef)
 	p.bindingRef = 0
-	p.timeoutTimer = nil
-	callbacks := make([]*pushBinding, len(p.callbacks))
-	copy(callbacks, p.callbacks)
+	p.reply = payload
+	callbacks := append([]*pushBinding(nil), p.callbacks...)
 	p.mu.Unlock()
-
-	if ref != 0 {
-		p.channel.Off(ref)
+	status, response, ok := p.deconstructPayload(payload)
+	if !ok {
+		return
 	}
 	for _, callback := range callbacks {
-		if callback.status == "timeout" {
-			go callback.callback(nil)
+		if callback.status == status {
+			go callback.callback(response)
 		}
 	}
 }
 
 // reset this push so that it will no longer timeout and won't process messages from the server.
 func (p *Push) reset() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.resetLocked()
+}
+
+func (p *Push) resetLocked() {
 	p.cancelTimeout()
 	if p.bindingRef != 0 {
 		p.channel.Off(p.bindingRef)
 	}
+	p.bindingRef = 0
 	p.Ref = 0
+	p.sent = false
+	p.reply = nil
 }

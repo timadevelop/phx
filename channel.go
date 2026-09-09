@@ -371,14 +371,10 @@ func (c *Channel) Topic() string {
 
 // JoinRef returns the JoinRef for this channel, which is the Ref of the Push returned by Join
 func (c *Channel) JoinRef() Ref {
-	c.mu.RLock()
-	defer c.mu.RUnlock()
-
-	if c.joinPush != nil {
-		return c.joinPush.Ref
-	} else {
-		return 0
+	if push := c.getJoinPush(); push != nil {
+		return push.Reference()
 	}
+	return 0
 }
 
 func (c *Channel) setState(state ChannelState) {
