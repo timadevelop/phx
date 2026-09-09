@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -39,7 +40,15 @@ type Socket struct {
 	Serializer Serializer
 
 	// miscellaneous private members
-	refGenerator     *atomicRef
+	refGenerator *atomicRef
+	// mu guards the registries below. Callbacks and channels are registered by
+	// user goroutines while the transport goroutines iterate them, so every
+	// dispatch works from a snapshot taken under the lock and never calls user
+	// code while holding it.
+	mu sync.RWMutex
+	// createMu serializes create-or-get for channels, so two callers asking for
+	// the same topic cannot each build a channel for it.
+	createMu         sync.Mutex
 	openCallbacks    map[Ref]func()
 	closeCallbacks   map[Ref]func()
 	errorCallbacks   map[Ref]func(error)
@@ -180,6 +189,8 @@ func (s *Socket) MakeRef() Ref {
 // Returns a unique Ref that can be used to cancel this callback via Off.
 func (s *Socket) OnOpen(callback func()) Ref {
 	ref := s.MakeRef()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.openCallbacks[ref] = callback
 	return ref
 }
@@ -188,6 +199,8 @@ func (s *Socket) OnOpen(callback func()) Ref {
 // Returns a unique Ref that can be used to cancel this callback via Off.
 func (s *Socket) OnClose(callback func()) Ref {
 	ref := s.MakeRef()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.closeCallbacks[ref] = callback
 	return ref
 }
@@ -196,6 +209,8 @@ func (s *Socket) OnClose(callback func()) Ref {
 // Returns a unique Ref that can be used to cancel this callback via Off.
 func (s *Socket) OnError(callback func(error)) Ref {
 	ref := s.MakeRef()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.errorCallbacks[ref] = callback
 	return ref
 }
@@ -204,12 +219,17 @@ func (s *Socket) OnError(callback func(error)) Ref {
 // Returns a unique Ref that can be used to cancel this callback via Off.
 func (s *Socket) OnMessage(callback func(Message)) Ref {
 	ref := s.MakeRef()
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	s.messageCallbacks[ref] = callback
 	return ref
 }
 
 // Off cancels the given callback from being called.
 func (s *Socket) Off(ref Ref) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	_, ok := s.openCallbacks[ref]
 	if ok {
 		delete(s.openCallbacks, ref)
@@ -237,33 +257,54 @@ func (s *Socket) Off(ref Ref) {
 
 // Channel creates a new instance of phx.Channel, or returns an existing instance if it had already been created.
 func (s *Socket) Channel(topic string, params map[string]string) *Channel {
-	channel, exists := s.channels[topic]
-	if exists {
-		return channel
-	} else {
-		channel := NewChannel(topic, params, s)
-		return channel
-	}
+	// NewChannel returns the existing channel for the topic, under the same
+	// lock that would create one.
+	return NewChannel(topic, params, s)
 }
 
 func (s *Socket) hasChannel(topic string) bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	_, exists := s.channels[topic]
 	return exists
 }
 
 func (s *Socket) getChannel(topic string) (*Channel, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	channel, exists := s.channels[topic]
 	return channel, exists
 }
 
 func (s *Socket) addChannel(channel *Channel) {
-	s.channels[channel.topic] = channel
-	s.Logger.Printf(LogDebug, "socket", "Added channel '%v'. Open channels: %v", channel.topic, len(s.channels))
+	s.mu.Lock()
+	count := len(s.channels)
+	if _, exists := s.channels[channel.topic]; !exists {
+		s.channels[channel.topic] = channel
+		count++
+	}
+	s.mu.Unlock()
+	s.Logger.Printf(LogDebug, "socket", "Added channel '%v'. Open channels: %v", channel.topic, count)
 }
 
 func (s *Socket) removeChannel(channel *Channel) {
+	s.mu.Lock()
 	delete(s.channels, channel.topic)
-	s.Logger.Printf(LogDebug, "socket", "Removed channel '%v'. Open channels: %v", channel.topic, len(s.channels))
+	count := len(s.channels)
+	s.mu.Unlock()
+	s.Logger.Printf(LogDebug, "socket", "Removed channel '%v'. Open channels: %v", channel.topic, count)
+}
+
+// callbackSnapshot copies a registry so the caller can dispatch without holding
+// the lock, and without blocking registration from inside a callback.
+func callbackSnapshot[T any](s *Socket, callbacks map[Ref]T) []T {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	snapshot := make([]T, 0, len(callbacks))
+	for _, cb := range callbacks {
+		snapshot = append(snapshot, cb)
+	}
+	return snapshot
 }
 
 // implements TransportHandler
@@ -275,7 +316,7 @@ func (s *Socket) reconnectAfter(tries int) time.Duration {
 func (s *Socket) onConnOpen() {
 	s.Logger.Printf(LogInfo, "socket", "Connected to %v", s.EndPoint)
 	s.startHeartbeat()
-	for _, cb := range s.openCallbacks {
+	for _, cb := range callbackSnapshot(s, s.openCallbacks) {
 		go cb()
 	}
 }
@@ -283,13 +324,13 @@ func (s *Socket) onConnOpen() {
 func (s *Socket) onConnClose() {
 	s.Logger.Printf(LogInfo, "socket", "Disconnected from %v", s.EndPoint)
 	s.stopHeartbeat()
-	for _, cb := range s.closeCallbacks {
+	for _, cb := range callbackSnapshot(s, s.closeCallbacks) {
 		go cb()
 	}
 }
 
 func (s *Socket) callErrorCallbacks(err error) {
-	for _, cb := range s.errorCallbacks {
+	for _, cb := range callbackSnapshot(s, s.errorCallbacks) {
 		go cb(err)
 	}
 }
@@ -327,11 +368,17 @@ func (s *Socket) onConnMessage(data []byte) {
 		return
 	}
 
-	for _, cb := range s.messageCallbacks {
+	for _, cb := range callbackSnapshot(s, s.messageCallbacks) {
 		go cb(*msg)
 	}
 
+	s.mu.RLock()
+	channels := make([]*Channel, 0, len(s.channels))
 	for _, channel := range s.channels {
+		channels = append(channels, channel)
+	}
+	s.mu.RUnlock()
+	for _, channel := range channels {
 		channel.process(msg)
 	}
 }

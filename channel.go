@@ -37,6 +37,12 @@ type Channel struct {
 // NewChannel creates a new Channel attached to the Socket. If there is already a Channel for the given topic, that
 // channel is returned instead of creating a new one.
 func NewChannel(topic string, params map[string]string, socket *Socket) *Channel {
+	// Create-or-get has to be atomic: two goroutines asking for the same topic
+	// must end up with one channel, and the socket registries must not be
+	// written while a transport goroutine iterates them.
+	socket.createMu.Lock()
+	defer socket.createMu.Unlock()
+
 	channel, exists := socket.getChannel(topic)
 	if exists {
 		return channel
