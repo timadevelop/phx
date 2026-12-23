@@ -470,6 +470,8 @@ func (s *Socket) heartbeat(hbClose chan any, hbMsg chan *Message) {
 				err := s.PushMessage(Message{Topic: "phoenix", Event: string(HeartBeatEvent), Payload: nil, Ref: ref})
 				if err != nil {
 					s.Logger.Println(LogError, "heartbeat", "Error when sending heartbeat", err)
+					// Not sent, so no reply is due: try again at the next interval.
+					s.setHeartbeatRef(hbClose, 0)
 				}
 			} else {
 				s.Logger.Println(LogDebug, "heartbeat", "heartbeat timeout")

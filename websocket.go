@@ -4,12 +4,16 @@ import (
 	"errors"
 	"fmt"
 	"github.com/gorilla/websocket"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"sync"
 	"time"
 )
+
+// ErrQueueFull is Send's error while the connection takes messages slower than they come. The message was not queued.
+var ErrQueueFull = errors.New("send queue is full")
 
 // Websocket is a Transport that connects to the server via Websockets. It is based on
 // [gorilla.Websocket](https://pkg.go.dev/github.com/gorilla/websocket). The Dialer defaults to websocket.DefaultDialer.
@@ -20,6 +24,7 @@ type Websocket struct {
 	endPoint        *url.URL
 	requestHeader   http.Header
 	connectTimeout  time.Duration
+	writeTimeout    time.Duration
 	done            chan any
 	close           chan bool
 	reconnect       chan bool
@@ -35,8 +40,9 @@ type Websocket struct {
 
 func NewWebsocket(handler TransportHandler) *Websocket {
 	return &Websocket{
-		Dialer:  websocket.DefaultDialer,
-		Handler: handler,
+		Dialer:       websocket.DefaultDialer,
+		Handler:      handler,
+		writeTimeout: defaultWriteTimeout,
 	}
 }
 
@@ -123,8 +129,14 @@ func (w *Websocket) Send(msg []byte) error {
 		return errors.New("cannot Send when not connected or connecting")
 	}
 
-	w.send <- msg
-	return nil
+	// Never wait for room: on a stalled link that blocks the caller for as long
+	// as the stall lasts, when it could keep the message instead.
+	select {
+	case w.send <- msg:
+		return nil
+	default:
+		return ErrQueueFull
+	}
 }
 
 func (w *Websocket) startup() {
@@ -180,12 +192,15 @@ func (w *Websocket) dial() error {
 func (w *Websocket) closeConn() {
 	//fmt.Println("closeConn")
 
-	if w.connIsSet() {
+	// One copy throughout: the reader clears w.conn when a read fails, which can be in the middle of this.
+	conn := w.currentConn()
+
+	if conn != nil {
 		// attempt to gracefully close the connection by sending a close websocket message
 		data := websocket.FormatCloseMessage(websocket.CloseNormalClosure, "")
 		deadline := time.Now().Add(2 * time.Second)
 		w.setWaitingForClose(true)
-		err := w.conn.WriteControl(websocket.CloseMessage, data, deadline)
+		err := conn.WriteControl(websocket.CloseMessage, data, deadline)
 		if err == nil {
 			// Wait for a close message to be received by `connectionReader`, or time out after 2 seconds
 			w.setWaitingForClose(true)
@@ -197,25 +212,65 @@ func (w *Websocket) closeConn() {
 		w.setWaitingForClose(false)
 	}
 
-	if w.connIsSet() {
-		err := w.conn.Close()
-		if err != nil {
+	if conn != nil {
+		err := conn.Close()
+		// The reader closes a connection it failed to read from.
+		if err != nil && !errors.Is(err, net.ErrClosed) {
 			w.Handler.onConnError(err)
 		}
 
 		w.setConn(nil)
 	}
 
+	w.dropQueued()
 	w.Handler.onConnClose()
 	w.setClosing(false)
+}
+
+// dropQueued empties the send queue of a connection that ended. The server
+// left the channels those messages are for with it, so it would refuse them on
+// the next one, and a full queue would refuse the joins.
+func (w *Websocket) dropQueued() {
+	for {
+		select {
+		case <-w.send:
+		default:
+			return
+		}
+	}
 }
 
 func (w *Websocket) writeToConn(data []byte) error {
 	if !w.connIsReady() {
 		return errors.New("connection is not open")
 	}
+	conn := w.currentConn()
+	if conn == nil {
+		return errors.New("connection is not open")
+	}
 
-	return w.conn.WriteMessage(websocket.TextMessage, data)
+	// A link that stalls without closing blocks the write once the kernel's
+	// buffer is full. The deadline moves on with every chunk, so it ends a
+	// link that takes nothing, not a slow one that is still taking a message.
+	progress := func() { _ = conn.SetWriteDeadline(time.Now().Add(w.writeTimeout)) }
+	progress()
+	writer, err := conn.NextWriter(websocket.TextMessage)
+	if err != nil {
+		return err
+	}
+	for len(data) > 0 {
+		n := len(data)
+		if n > writeChunk {
+			n = writeChunk
+		}
+		progress()
+		if _, err := writer.Write(data[:n]); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	progress()
+	return writer.Close()
 }
 
 func (w *Websocket) readFromConn() ([]byte, error) {
@@ -223,8 +278,15 @@ func (w *Websocket) readFromConn() ([]byte, error) {
 		return nil, errors.New("connection is not open")
 	}
 
-	messageType, data, err := w.conn.ReadMessage()
+	conn := w.currentConn()
+	if conn == nil {
+		return nil, errors.New("connection is not open")
+	}
+
+	messageType, data, err := conn.ReadMessage()
 	if err != nil {
+		// Closed at once, so a write still waiting on it ends now, not while the next connection is up.
+		_ = conn.Close()
 		return nil, err
 	}
 	if messageType != websocket.TextMessage {
@@ -354,6 +416,13 @@ func (w *Websocket) connectionReader() {
 
 		w.Handler.onConnMessage(data)
 	}
+}
+
+func (w *Websocket) currentConn() *websocket.Conn {
+	w.mu.RLock()
+	defer w.mu.RUnlock()
+
+	return w.conn
 }
 
 func (w *Websocket) setStarted(started bool) {

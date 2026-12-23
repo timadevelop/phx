@@ -14,10 +14,16 @@ const (
 	// defaultHeartbeatInterval is the default time between heartbeats
 	defaultHeartbeatInterval = 30 * time.Second
 
+	// defaultWriteTimeout is how long the connection may take nothing at all while writing before it is given up
+	defaultWriteTimeout = 30 * time.Second
+
 	// busyWait is the time for goroutines to sleep while waiting. Lower = more CPU. Higher = less responsive
 	busyWait = 100 * time.Millisecond
 
-	// messageQueueLength is the number of messages to queue when not connected before blocking
+	// writeChunk is how much of a message is written under one write deadline
+	writeChunk = 4096
+
+	// messageQueueLength is the number of messages to queue before Send refuses more
 	messageQueueLength = 1000
 )
 
