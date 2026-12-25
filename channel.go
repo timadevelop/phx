@@ -10,6 +10,39 @@ type channelBinding struct {
 	ref      Ref
 	event    string
 	callback func(payload any)
+
+	// queue holds the payloads callback has not been given yet, and running is whether a goroutine is giving them.
+	mu      sync.Mutex
+	queue   []any
+	running bool
+}
+
+// deliver gives callback the payload, off the caller's goroutine, after every payload delivered before it: the server's
+// messages reach a callback in the order the server sent them.
+func (b *channelBinding) deliver(payload any) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.queue = append(b.queue, payload)
+	if !b.running {
+		b.running = true
+		go b.run()
+	}
+}
+
+func (b *channelBinding) run() {
+	for {
+		b.mu.Lock()
+		if len(b.queue) == 0 {
+			b.queue, b.running = nil, false
+			b.mu.Unlock()
+			return
+		}
+		payload := b.queue[0]
+		b.queue[0] = nil
+		b.queue = b.queue[1:]
+		b.mu.Unlock()
+		b.callback(payload)
+	}
 }
 
 // A Channel is a unique connection to the given Topic on the server. You can have many Channels connected over one
@@ -224,7 +257,8 @@ func (c *Channel) Push(event string, payload any) (*Push, error) {
 	return push, err
 }
 
-// On will register the given callback for all matching events received on this Channel.
+// On will register the given callback for all matching events received on this Channel. The callback gets them one at a
+// time, in the order they came, so one that takes long should hand its work to a goroutine of its own.
 // Returns a unique Ref that can be used to cancel this callback via Off.
 func (c *Channel) On(event string, callback func(payload any)) (bindingRef Ref) {
 	bindingRef = c.refGenerator.nextRef()
@@ -351,7 +385,7 @@ func (c *Channel) trigger(event string, ref Ref, payload any) {
 	// For a given channelBinding to get called it must match the event and either have ref == 0 or match the ref
 	for _, binding := range c.bindings {
 		if binding.event == event && (binding.ref == 0 || binding.ref == ref) {
-			go binding.callback(payload)
+			binding.deliver(payload)
 		}
 	}
 }
