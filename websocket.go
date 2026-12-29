@@ -18,8 +18,12 @@ var ErrQueueFull = errors.New("send queue is full")
 // Websocket is a Transport that connects to the server via Websockets. It is based on
 // [gorilla.Websocket](https://pkg.go.dev/github.com/gorilla/websocket). The Dialer defaults to websocket.DefaultDialer.
 type Websocket struct {
-	Dialer          *websocket.Dialer
-	Handler         TransportHandler
+	Dialer  *websocket.Dialer
+	Handler TransportHandler
+	// CompressionLevel is the compress/flate level of the messages sent, on a connection that compresses them (see
+	// Dialer.EnableCompression). 0, or a level flate does not have, leaves gorilla's default. Set it before Connect.
+	CompressionLevel int
+
 	conn            *websocket.Conn
 	endPoint        *url.URL
 	requestHeader   http.Header
@@ -181,6 +185,11 @@ func (w *Websocket) dial() error {
 	}
 	//w.socket.Logger.Debugf("Connected conn: %+v\n\n", conn)
 	//w.socket.Logger.Debugf("Connected resp: %+v\n", resp)
+
+	if w.CompressionLevel != 0 {
+		// An error is a level flate does not have: the connection keeps its default and works as before.
+		_ = conn.SetCompressionLevel(w.CompressionLevel)
+	}
 
 	w.setConn(conn)
 	w.setReconnecting(false)
